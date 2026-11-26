@@ -42,12 +42,23 @@ them out as `sfx_sort.toml` so you can edit them. You can keep the config elsewh
 | | |
 |---|---|
 | Drop new sounds in | `<library>/_Inbox/` (loose files, or whole pack folders) |
+| Grab the latest downloads | automatic: each run first runs `file_download.sh` (gdown) into `_Inbox/` |
+| Sort without downloading | `./sfx_sort.py --no-fetch` (`--dry-run` never downloads either) |
 | Preview | `./sfx_sort.py --dry-run` |
 | Sort now | `./sfx_sort.py` |
 | Sort another library once | `./sfx_sort.py --library /other/library` |
 | Undo a run | `./sfx_sort.py --undo logs/moves-YYYYMMDD-HHMMSS.tsv` |
 | Couldn't place | `<library>/_Review/` + list in `logs/review-latest.txt` |
 | Exact copies | `<library>/_Duplicates/` (nothing is ever deleted) |
+
+## Downloads
+
+Before sorting, the script runs `fetch_script` (default `file_download.sh`, set to `""` in
+`sfx_sort.toml` to turn it off). That script fetches the Google Drive links it lists with
+[gdown](https://github.com/wkentaro/gdown) into `_Inbox/`. Links that finished downloading are recorded
+in `logs/downloaded.txt` and skipped on later runs, because archives are deleted once unpacked.
+To download a link again, delete its line. Files the fetch just wrote are sorted in the same run,
+without waiting out the 30-minute age check. If a download fails, the run logs it and sorts what arrived.
 
 ## How it decides
 

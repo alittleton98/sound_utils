@@ -2,21 +2,27 @@
 """
 sfx_sort.py - weekly sorter for an SFX library.
 
-Empties the configured inbox folders into the library's category folders:
+First grabs the latest downloads into _Inbox by running fetch_script (file_download.sh),
+then empties the configured inbox folders into the library's category folders:
   * UCS files      -> by CatID prefix in the filename (e.g. AMBForst_..., WHSH_...)
   * BWF metadata   -> by CatID in the file's iXML chunk, if the name has none
   * Soundly style  -> "Explosions, Designed, ..." (first field is the UCS category)
   * everything else-> keyword scoring on the filename + BWF description
+  * archives (.zip/.tar*/.7z/.rar) in _Inbox are unpacked into a folder first;
+    the archive is deleted once that folder exists
   * folders (packs) dropped into an inbox are moved whole, never split up
   * byte-identical copies go to _Duplicates, peak files travel with their audio
   * anything uncertain goes to _Review and is listed in logs/review-latest.txt
 
 Already-organized parts of the library are never touched.
 No third-party packages needed (Python 3.11+, or 3.8+ with `tomli`).
+.7z needs 7-Zip on the PATH; .rar needs a 7-Zip with the RAR codec, or unrar, unar or bsdtar
+(Debian/Ubuntu's `7zip` package can't decompress RAR: `apt install unrar` or `7zip-rar`).
 
 Usage:
   sfx_sort.py --library PATH          sort now (or set the library once, see below)
-  sfx_sort.py --dry-run               show what would happen, move nothing
+  sfx_sort.py --dry-run               show what would happen, move nothing (skips the fetch)
+  sfx_sort.py --no-fetch              sort what's already there, don't run fetch_script first
   sfx_sort.py --undo FILE             reverse a previous run using its journal (logs/moves-*.tsv)
   sfx_sort.py --init [--library PATH] write a default sfx_sort.toml (add --force to replace one)
   sfx_sort.py --set-library PATH      save the library path in the config
@@ -35,6 +41,9 @@ import os
 import re
 import shutil
 import struct
+import subprocess
+import tarfile
+import zipfile
 import sys
 import time
 from collections import Counter, defaultdict
@@ -81,6 +90,12 @@ dedupe            = true   # detect byte-identical copies
 dedupe_library    = true   # ...also against files already in the library (size check first, then hash)
 pack_min_agreement = 0.6   # share of a pack's files that must agree before the whole pack is moved
 orphan_sidecars   = "leave"  # "leave" or "review": peak files whose audio file is gone
+extract_archives  = ["_Inbox"] # inboxes whose archives are unpacked before sorting (archive deleted afterwards)
+
+# Run before sorting to grab the latest downloads. Called as: fetch_script <library>/<fetch_inbox>
+# Relative to this file's folder; "" turns it off. A failed fetch is logged and the sort still runs.
+fetch_script      = "file_download.sh"
+fetch_inbox       = "_Inbox"
 
 audio_ext   = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".m4a", ".bwf", ".w64", ".caf"]
 sidecar_ext = [".pkf", ".reapeaks", ".asd", ".sfk", ".peak", ".ovw", ".pk"]
@@ -243,14 +258,22 @@ CATID_RE = re.compile(r"^([A-Z][A-Za-z0-9]*?)_")
 DUP_SUFFIX_RE = re.compile(r" \d+$")
 
 
+# --------------------------------------------------------------------------- progress output
+def vlog(level: int, msg: str):
+    """Print a progress line, indented by detail level (1 = step, 2 = per file, 3 = classification detail)."""
+    print(("  " * (level - 1)) + msg, flush=True)
+
+
 # --------------------------------------------------------------------------- config
 class Config:
     def __init__(self, path: Path, library_override: str | None = None, require_library: bool = True):
         if path.is_file():
             with open(path, "rb") as f:
                 c = tomllib.load(f)
+            self.source = str(path)
         else:  # no config file: run on the built-in defaults
             c = tomllib.loads(DEFAULT_CONFIG)
+            self.source = f"built-in defaults ({path} not found)"
         base = path.resolve().parent
         rel = lambda p: Path(os.path.expanduser(p)) if os.path.isabs(os.path.expanduser(p)) else (base / p).resolve()
         if library_override:
@@ -276,6 +299,9 @@ class Config:
         self.dedupe_library = bool(c.get("dedupe_library", True))
         self.pack_min = float(c.get("pack_min_agreement", 0.6))
         self.orphan_sidecars = c.get("orphan_sidecars", "leave")
+        self.extract_inboxes = {n.lower() for n in c.get("extract_archives", ["_Inbox"])}
+        self.fetch_script = rel(c["fetch_script"]) if c.get("fetch_script") else None
+        self.fetch_inbox = c.get("fetch_inbox", "_Inbox")
         self.audio_ext = {e.lower() for e in c.get("audio_ext", [".wav"])}
         self.sidecar_ext = {e.lower() for e in c.get("sidecar_ext", [".pkf", ".reapeaks"])}
         self.ignore = {n.lower() for n in c.get("ignore_names", [])}
@@ -304,6 +330,20 @@ class Config:
                 cid = row.get("catid")
                 if cid:
                     self.ucs_exact[cid] = (row.get("category", "").upper(), row.get("subcategory", ""))
+        vlog(1, f"loaded {len(self.ucs_exact)} UCS CatIDs from {path}")
+
+    def describe(self):
+        vlog(1, f"config: {self.source}")
+        vlog(1, f"library: {self.library}")
+        vlog(1, f"inboxes: {', '.join(self.inboxes)} (archives unpacked in: {', '.join(sorted(self.extract_inboxes)) or 'none'})")
+        vlog(1, f"fetch: {f'{self.fetch_script} -> {self.fetch_inbox}/' if self.fetch_script else 'off'}")
+        vlog(1, f"review -> {self.review_dir}/, duplicates -> {self.duplicates_dir}/, logs -> {self.log_dir}")
+        vlog(1, f"min age {self.min_age / 60:g} min, dedupe={self.dedupe} (library={self.dedupe_library}), "
+                f"pack agreement >= {self.pack_min:.0%}, orphan peak files: {self.orphan_sidecars}")
+        vlog(2, f"audio ext: {' '.join(sorted(self.audio_ext))}")
+        vlog(2, f"sidecar ext: {' '.join(sorted(self.sidecar_ext))}")
+        vlog(2, f"keyword folders: {len(self.keywords)}, UCS category mappings: {len(self.cat_to_folder)}, "
+                f"CatID overrides: {len(self.catid_overrides)}")
 
 
 # --------------------------------------------------------------------------- metadata
@@ -374,14 +414,20 @@ def classify_file(cfg: Config, path: Path) -> Decision:
             folder = folder_for_ucs(cfg, catid, hit[0])
             if folder:
                 return Decision(folder, f"UCS {catid}", hit[0], hit[1])
+            vlog(3, f"{path.name}: CatID {catid} -> {hit[0]}, but no folder is mapped to it")
+        else:
+            vlog(3, f"{path.name}: '{catid}' looks like a CatID but isn't a known UCS one")
     # 2. iXML CatID / bext description
     desc, xml_catid = ("", "")
     if path.suffix.lower() in (".wav", ".bwf", ".w64"):
         desc, xml_catid = read_bwf(path)
+        if desc or xml_catid:
+            vlog(3, f"{path.name}: BWF description={desc!r} iXML CatID={xml_catid!r}")
     if xml_catid:
         hit = resolve_catid(cfg, xml_catid)
         if hit and (folder := folder_for_ucs(cfg, xml_catid, hit[0])):
             return Decision(folder, f"iXML {xml_catid}", hit[0], hit[1])
+        vlog(3, f"{path.name}: iXML CatID {xml_catid} not usable")
     # 3. Soundly comma style: "Explosions, Designed, ..."
     if "," in stem:
         first = stem.split(",", 1)[0].strip().upper()
@@ -486,6 +532,63 @@ def preference(p: Path) -> tuple:
 
 
 # --------------------------------------------------------------------------- the run
+ARCHIVE_EXTS = (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".tar", ".zip", ".7z", ".rar")
+ARCHIVE_JUNK = {"__macosx"}
+
+
+def archive_stem(path: Path) -> str | None:
+    """Folder name an archive unpacks into, or None if it isn't an archive."""
+    low = path.name.lower()
+    for ext in ARCHIVE_EXTS:
+        if low.endswith(ext) and len(low) > len(ext):
+            return path.name[: -len(ext)].rstrip(" .")
+    return None
+
+
+def extract_archive(archive: Path, dest: Path):
+    low = archive.name.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:  # zipfile strips absolute paths and '..'
+            z.extractall(dest)
+    elif low.endswith(".7z") or low.endswith(".rar"):
+        # Try each available tool in turn: some 7-Zip builds (e.g. Debian/Ubuntu "+dfsg")
+        # list RARs fine but can't decompress them ("Unsupported Method").
+        commands = []
+        if seven := shutil.which("7z") or shutil.which("7zz") or shutil.which("7za"):
+            commands.append(("7z", [seven, "x", "-y", "-bd", f"-o{dest}", str(archive)]))
+        if low.endswith(".rar"):
+            if exe := shutil.which("unrar"):
+                commands.append(("unrar", [exe, "x", "-y", "-o+", "-idq", str(archive), str(dest) + os.sep]))
+            if exe := shutil.which("unar"):
+                commands.append(("unar", [exe, "-q", "-f", "-D", "-o", str(dest), str(archive)]))
+            if exe := shutil.which("bsdtar"):
+                commands.append(("bsdtar", [exe, "-xf", str(archive), "-C", str(dest)]))
+        if not commands:
+            raise RuntimeError("needs 7-Zip (7z)" + (", unrar, unar or bsdtar" if low.endswith(".rar") else "") + " on the PATH")
+        errors = []
+        for name, cmd in commands:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                return
+            out = (r.stderr or r.stdout).strip()
+            errors.append(f"{name}: {out.splitlines()[-1] if out else f'exit {r.returncode}'}")
+            for e in list(dest.iterdir()):  # clear partial output before the next tool
+                if e.is_dir() and not e.is_symlink():
+                    shutil.rmtree(e)
+                else:
+                    e.unlink()
+        raise RuntimeError("; ".join(errors))
+    else:
+        with tarfile.open(archive) as t:
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(dest, filter="data")  # blocks path traversal / links outside dest
+            else:  # pragma: no cover - old Pythons
+                for m in t.getmembers():
+                    if m.name.startswith(("/", "\\")) or ".." in Path(m.name).parts or m.issym() or m.islnk():
+                        raise RuntimeError(f"unsafe path in archive: {m.name}")
+                t.extractall(dest)
+
+
 class Sorter:
     def __init__(self, cfg: Config, dry: bool):
         self.cfg, self.dry = cfg, dry
@@ -495,12 +598,17 @@ class Sorter:
         self.skipped: list[tuple[str, str]] = []
         self.now = time.time()
         self.lib_sizes: dict[int, list[Path]] | None = None
+        self.unpacked: list[tuple[Path, Path, str]] = []  # (archive, folder, note)
+        self.fresh_packs: set[Path] = set()  # folders unpacked this run: complete, so skip the age check
+        self.fetched: set[Path] = set()  # inbox entries the fetch step just finished writing: also complete
 
     # ---- library size index for dedupe against existing files
     def library_index(self) -> dict[int, list[Path]]:
         if self.lib_sizes is None:
             self.lib_sizes = defaultdict(list)
             skip = {i.lower() for i in self.cfg.inboxes} | {self.cfg.review_dir.lower(), self.cfg.duplicates_dir.lower()}
+            vlog(1, "indexing library audio files for duplicate checks...")
+            t0 = time.time()
             for top in self.lib.iterdir():
                 if not top.is_dir() or top.name.lower() in skip:
                     continue
@@ -513,19 +621,25 @@ class Sorter:
                                 self.lib_sizes[p.stat().st_size].append(p)
                             except OSError:
                                 pass
+            n = sum(len(v) for v in self.lib_sizes.values())
+            vlog(1, f"indexed {n} library audio files in {time.time() - t0:.1f}s")
         return self.lib_sizes
 
     def existing_copy(self, f: Path) -> Path | None:
         size = f.stat().st_size
         for other in self.library_index().get(size, []):
             if other != f and sha1(other) == sha1(f):
+                vlog(2, f"{f.name}: identical to {other.relative_to(self.lib)}")
                 return other
         return None
 
     # ---- moving
     def move(self, src: Path, dst: Path, reason: str):
-        dst = unique_path(dst)
+        wanted, dst = dst, unique_path(dst)
+        if dst != wanted:
+            vlog(2, f"{wanted.name} already exists at destination, using {dst.name}")
         self.moves.append((src, dst, reason))
+        vlog(2, f"{'would move' if self.dry else 'move'} {src.relative_to(self.lib)} -> {dst.relative_to(self.lib)}  [{reason}]")
         if self.dry:
             return dst
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -541,10 +655,66 @@ class Sorter:
         return base
 
     def recent(self, p: Path) -> bool:
+        if p in self.fetched:
+            return False
         try:
             return self.now - p.stat().st_mtime < self.cfg.min_age
         except OSError:
             return True
+
+    # ---- archives in an inbox
+    def unpack_archives(self, inbox: Path):
+        for f in sorted(inbox.iterdir()):
+            if not f.is_file() or f.name.startswith(".") or not (stem := archive_stem(f)):
+                continue
+            rel = str(f.relative_to(self.lib))
+            vlog(1, f"archive {rel}")
+            if self.recent(f):
+                vlog(2, "modified recently, leaving it for next run")
+                self.skipped.append((rel, "archive modified recently"))
+                continue
+            target = inbox / stem
+            if target.is_dir():  # already unpacked (e.g. an earlier run): the archive is redundant
+                vlog(2, f"folder {stem}/ already exists, archive is redundant")
+                self.unpacked.append((f, target, "folder already exists, " + ("would delete archive" if self.dry else "archive deleted")))
+                if not self.dry:
+                    f.unlink()
+                continue
+            if target.exists():
+                self.skipped.append((rel, f"can't unpack: a file named {stem} is in the way"))
+                continue
+            if self.dry:
+                self.unpacked.append((f, target, "would unpack and delete archive"))
+                continue
+            tmp = inbox / f".unpacking-{stem}"
+            shutil.rmtree(tmp, ignore_errors=True)
+            t0 = time.time()
+            vlog(2, f"unpacking {f.stat().st_size / 1e6:.1f} MB into {tmp.name}/")
+            try:
+                tmp.mkdir()
+                extract_archive(f, tmp)
+                for junk in [e for e in tmp.iterdir() if e.name.lower() in ARCHIVE_JUNK]:
+                    shutil.rmtree(junk, ignore_errors=True)
+                top = list(tmp.iterdir())
+                if not top:
+                    raise RuntimeError("archive is empty")
+                if len(top) == 1 and top[0].is_dir():  # Pack.zip -> Pack/...: don't nest Pack/Pack
+                    vlog(2, f"single top-level folder {top[0].name}/, flattening into {stem}/")
+                    top[0].rename(target)
+                else:
+                    vlog(2, f"{len(top)} top-level entries, keeping them under {stem}/")
+                    tmp.rename(target)
+            except Exception as e:  # noqa: BLE001 - a bad archive must not stop the run
+                vlog(1, f"  failed: {e}")
+                self.skipped.append((rel, f"can't unpack: {e}"))
+                continue
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if target.is_dir():
+                vlog(2, f"unpacked in {time.time() - t0:.1f}s, deleting archive")
+                f.unlink()
+                self.fresh_packs.add(target)
+                self.unpacked.append((f, target, "unpacked, archive deleted"))
 
     # ---- loose files in an inbox
     def sort_files(self, inbox: Path, files: list[Path]):
@@ -552,12 +722,14 @@ class Sorter:
         siblings = {f.name.lower(): f for f in files}
         audio = [f for f in files if f.suffix.lower() in cfg.audio_ext]
         claimed: set[Path] = set()
+        vlog(1, f"{len(files)} loose files ({len(audio)} audio)")
         groups = {a: sidecars_for(a, siblings, cfg) for a in audio}
         for s in groups.values():
             claimed.update(s)
 
         dup_of: dict[Path, Path] = {}
         if cfg.dedupe:
+            vlog(2, "checking for duplicates within the inbox...")
             by_size = defaultdict(list)
             for a in audio:
                 by_size[a.stat().st_size].append(a)
@@ -571,9 +743,12 @@ class Sorter:
                     copies.sort(key=preference)
                     for extra in copies[1:]:
                         dup_of[extra] = copies[0]
+            vlog(2, f"{len(dup_of)} duplicate(s) found within the inbox")
 
-        for a in sorted(audio):
+        for i, a in enumerate(sorted(audio), 1):
+            vlog(2, f"[{i}/{len(audio)}] {a.name}" + (f" (+{len(groups[a])} peak file(s))" if groups[a] else ""))
             if self.recent(a):
+                vlog(2, "modified recently, skipping")
                 self.skipped.append((str(a.relative_to(self.lib)), "modified recently"))
                 continue
             group = [a] + groups[a]
@@ -588,6 +763,7 @@ class Sorter:
                     self.move(f, dest / f.name, f"already in library: {orig.relative_to(self.lib)}")
                 continue
             d = classify_file(cfg, a)
+            vlog(2, f"classified: {d.folder or cfg.review_dir} ({d.reason or 'review'})")
             if d.folder and d.folder != cfg.review_dir:
                 dest = self.dest_dir(d.folder, d, inbox.name)
                 for f in group:
@@ -623,17 +799,22 @@ class Sorter:
                     pass
                 if p.suffix.lower() in cfg.audio_ext:
                     audio.append(p)
-        if self.now - newest < cfg.min_age:
+        vlog(1, f"pack {pack.name}/ ({len(audio)} audio files)")
+        if pack not in self.fresh_packs and pack not in self.fetched and self.now - newest < cfg.min_age:
+            vlog(2, "contains recently modified files, skipping")
             self.skipped.append((str(pack.relative_to(self.lib)) + "/", "pack modified recently"))
             return
         # 1) a pack's own name is usually the best label ("Gun Handling", "NEON - SCI-FI Elements")
-        winner, reason = pick(keyword_scores(cfg, pack.name), 1), ""
+        name_scores = keyword_scores(cfg, pack.name)
+        vlog(2, "pack name keywords: " + (", ".join(f"{f}={s}" for f, s in name_scores.most_common(3)) or "none"))
+        winner, reason = pick(name_scores, 1), ""
         if winner:
             why = f"pack name -> {winner}"
         else:
             # 2) otherwise let the files vote
             votes: Counter = Counter(classify_file(cfg, a).folder for a in audio)
             votes.pop(None, None)
+            vlog(2, "file votes: " + (", ".join(f"{f}={n}" for f, n in votes.most_common(5)) or "none"))
             if votes:
                 top, n = votes.most_common(1)[0]
                 share = n / max(1, len(audio))
@@ -649,22 +830,82 @@ class Sorter:
                 self.move(pack, target, why)
                 return
             reason = f"pack: {winner}/{pack.name} already exists"
+        vlog(2, f"sending to {cfg.review_dir}: {reason}")
         self.move(pack, self.lib / cfg.review_dir / pack.name, reason)
         self.review.append((pack.name + "/", reason))
 
     # ---- entry point
+    # ---- grab the latest downloads before sorting
+    def fetch(self):
+        cfg = self.cfg
+        script = cfg.fetch_script
+        if not script:
+            return
+        if self.dry:
+            vlog(1, f"dry run: not running fetch script {script}")
+            return
+        if not script.is_file():
+            vlog(1, f"fetch script not found: {script}, sorting what's already there")
+            self.skipped.append((str(script), "fetch script not found"))
+            return
+        inbox = find_dir_ci(self.lib, cfg.fetch_inbox)
+        inbox.mkdir(parents=True, exist_ok=True)
+
+        def snapshot() -> dict[Path, tuple[float, int]]:
+            out = {}
+            for e in inbox.iterdir():
+                try:
+                    st = e.stat()
+                    out[e] = (st.st_mtime, st.st_size)
+                except OSError:
+                    pass
+            return out
+
+        before = snapshot()
+        cmd = [str(script), str(inbox)]
+        if os.name == "nt" or not os.access(script, os.X_OK):
+            cmd.insert(0, shutil.which("bash") or "bash")
+        vlog(1, f"== fetching latest into {inbox.name}/ with {script.name}")
+        t0 = time.time()
+        try:
+            r = subprocess.run(cmd, cwd=script.parent)
+            code = r.returncode
+        except OSError as e:
+            code = None
+            vlog(1, f"  can't run fetch script: {e}")
+        # Anything new or changed in the inbox was written by the fetch, which has now exited,
+        # so it is complete: exempt it from the "modified recently" check.
+        after = snapshot()
+        self.fetched = {e for e, sig in after.items() if before.get(e) != sig}
+        self.now = time.time()
+        vlog(1, f"fetch finished in {time.time() - t0:.1f}s, {len(self.fetched)} new item(s) in {inbox.name}/")
+        if code != 0:
+            why = f"fetch script exited with {code}" if code is not None else "fetch script could not run"
+            vlog(1, f"  warning: {why}; sorting what did arrive")
+            self.skipped.append((str(script.name), why))
+
     def run(self):
         cfg = self.cfg
         if not self.lib.is_dir():
             sys.exit(f"sfx_sort: library not found: {self.lib}")
+        t0 = time.time()
+        vlog(1, f"starting {'dry run' if self.dry else 'run'}")
+        self.fetch()
         for name in cfg.inboxes:
             inbox = find_dir_ci(self.lib, name)
             if not inbox.is_dir():
+                vlog(1, f"inbox {name}/ not found, skipping")
                 continue
-            entries = [e for e in inbox.iterdir() if e.name.lower() not in cfg.ignore and not e.name.startswith(".")]
+            vlog(1, f"== inbox {inbox.name}/")
+            unpack = inbox.name.lower() in cfg.extract_inboxes
+            if unpack:
+                self.unpack_archives(inbox)
+            entries = [e for e in inbox.iterdir() if e.name.lower() not in cfg.ignore and not e.name.startswith(".")
+                       and not (unpack and e.is_file() and archive_stem(e))]  # leftover archives are already reported
             self.sort_files(inbox, [e for e in entries if e.is_file()])
             for pack in sorted(e for e in entries if e.is_dir()):
                 self.sort_pack(inbox, pack)
+        vlog(1, f"done in {time.time() - t0:.1f}s")
         self.report()
 
     def report(self):
@@ -676,6 +917,8 @@ class Sorter:
             summary[Path(rel(dst)).parts[0]] += 1
         tag = "DRY RUN - nothing moved" if self.dry else "moved"
         print(f"sfx_sort {stamp}: {len(self.moves)} items {tag}, {len(self.review)} for review, {len(self.skipped)} skipped")
+        for arc, folder, note in self.unpacked:
+            print(f"  archive {rel(arc)} -> {rel(folder)}/  [{note}]")
         for folder, n in summary.most_common():
             print(f"  {n:5d}  -> {folder}")
         if self.dry:
@@ -704,6 +947,7 @@ def undo(journal: Path, dry: bool):
     lib = Path(lines[0].split("\t", 1)[1]) if lines and lines[0].startswith("# library") else None
     if not lib:
         sys.exit("sfx_sort: journal has no library header")
+    vlog(1, f"undoing {len(lines) - 1} moves from {journal} (library {lib})")
     done = 0
     for line in reversed(lines[1:]):
         src, dst, *_ = line.split("\t")
@@ -791,6 +1035,7 @@ def main():
     ap.add_argument("--library", "-l", metavar="PATH", help="SFX library folder (overrides config and $SFX_LIBRARY)")
     ap.add_argument("--config", type=Path, default=Path(os.environ.get("SFX_SORT_CONFIG", DEFAULT_CONFIG_PATH)))
     ap.add_argument("--dry-run", "-n", action="store_true")
+    ap.add_argument("--no-fetch", action="store_true", help="don't run fetch_script before sorting")
     ap.add_argument("--undo", type=Path, metavar="JOURNAL")
     ap.add_argument("--init", action="store_true", help="write a default config file")
     ap.add_argument("--force", action="store_true", help="with --init: replace an existing config")
@@ -804,6 +1049,9 @@ def main():
 
     library = args.library or os.environ.get("SFX_LIBRARY") or None
     cfg = Config(args.config, library, require_library=not args.undo)
+    if args.no_fetch:
+        cfg.fetch_script = None
+    cfg.describe()
     lock = acquire_lock(cfg.lock_path)  # noqa: F841
     if args.undo:
         return undo(args.undo, args.dry_run)
